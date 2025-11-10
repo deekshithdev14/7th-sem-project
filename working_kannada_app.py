@@ -40,7 +40,7 @@ from models.cnn import ImprovedKannadaCNN, KannadaCNN
 
 # Working CNN Architecture (compatible with existing models)
 class WorkingKannadaCNN(torch.nn.Module):
-    def __init__(self, num_classes=391):
+    def __init__(self, num_classes=590):
         super().__init__()
         self.features = torch.nn.Sequential(
             # First block
@@ -120,8 +120,8 @@ def load_model():
     if checkpoint_path is None:
         print("No trained model found. Creating a new improved model...")
         # Create a new improved model with default classes
-        model = ImprovedKannadaCNN(num_classes=391).to(device)
-        class_names = [f"Class_{i}" for i in range(391)]
+        model = ImprovedKannadaCNN(num_classes=590).to(device)
+        class_names = [f"Class_{i}" for i in range(590)]
         return True
     
     try:
@@ -157,8 +157,8 @@ def load_model():
     except Exception as e:
         print(f"Error loading model: {e}")
         # Create a new improved model as fallback
-        model = ImprovedKannadaCNN(num_classes=391).to(device)
-        class_names = [f"Class_{i}" for i in range(391)]
+        model = ImprovedKannadaCNN(num_classes=590).to(device)
+        class_names = [f"Class_{i}" for i in range(590)]
         return True
 
 def preprocess_image(image):
@@ -223,8 +223,15 @@ def segment_characters(image):
         # Convert PIL to OpenCV format
         img_array = np.array(image.convert('L'))
         
-        # Apply threshold
+        # Apply threshold (invert for white text on black)
         _, binary = cv2.threshold(img_array, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        
+        # Morphological ops to join parts of the same character (e.g., Kannada diacritics)
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+        binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel, iterations=1)
+        
+        # Remove small specks (noise)
+        binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel, iterations=1)
         
         # Find contours
         contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -253,6 +260,40 @@ def segment_characters(image):
     except Exception as e:
         print(f"Error in segment_characters: {e}")
         return [], []
+
+def _infer_spaces_from_boxes(boxes):
+    """
+    Infer where spaces should be inserted between characters using horizontal gaps.
+    Heuristic:
+      - Compute typical character width (median of widths)
+      - Compute gaps between consecutive boxes
+      - Threshold = max(0.6 * median_width, median_gap + 0.5 * std_gap, percentile_75(gaps))
+      - Insert space when gap > threshold
+    Returns a boolean list of length len(boxes)-1 indicating whether a space follows box i.
+    """
+    if not boxes or len(boxes) < 2:
+        return []
+    
+    widths = np.array([w for (_, _, w, _) in boxes], dtype=np.float32)
+    median_width = float(np.median(widths)) if widths.size > 0 else 0.0
+    
+    rights = [x + w for (x, _, w, _) in boxes]
+    xs = [x for (x, _, _, _) in boxes]
+    gaps = np.array([xs[i] - rights[i-1] for i in range(1, len(boxes))], dtype=np.float32)
+    
+    if gaps.size == 0:
+        return []
+    
+    median_gap = float(np.median(gaps))
+    std_gap = float(np.std(gaps))
+    p75_gap = float(np.percentile(gaps, 75))
+    
+    thr_by_width = 0.6 * median_width if median_width > 0 else 0.0
+    thr_by_stats = median_gap + 0.5 * std_gap
+    threshold = max(thr_by_width, thr_by_stats, p75_gap)
+    
+    spaces = [bool(g > threshold) for g in gaps]
+    return spaces
 
 def process_pdf(pdf_file):
     """Process PDF file and extract pages as images"""
@@ -471,11 +512,15 @@ def recognize():
             sequence = ""
             total_confidence = 0.0
             all_predictions = []
+            spaces_between = _infer_spaces_from_boxes(boxes)
             
             for i, char_img in enumerate(characters):
                 char_tensor = preprocess_image(char_img)
                 predicted_char, confidence, top5 = predict_character(char_tensor)
                 sequence += predicted_char
+                # Insert a space if gap indicates word separation
+                if i < len(spaces_between) and spaces_between[i]:
+                    sequence += " "
                 total_confidence += confidence
                 all_predictions.append({
                     'position': i,
